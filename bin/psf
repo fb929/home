@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""psf - process tree for macOS, similar to `ps axfuwww` on Linux.
+
+Collects the process list with the BSD ps and prints it as a forest,
+keeping the usual `u` columns (USER, PID, %CPU, %MEM, VSZ, RSS, ...).
+Note: BSD ps has no long-form options, so short ones are used for it.
+"""
+
+import argparse
+import subprocess
+import sys
+
+VERSION = "1.0.0"
+
+# Order matters: every field except the last one must be a single token.
+PS_FIELDS = [
+    "user", "pid", "ppid", "pcpu", "pmem", "vsz", "rss",
+    "tt", "stat", "start", "time", "command",
+]
+HEADER = {
+    "user": "USER", "pid": "PID", "pcpu": "%CPU", "pmem": "%MEM",
+    "vsz": "VSZ", "rss": "RSS", "tt": "TTY", "stat": "STAT",
+    "start": "START", "time": "TIME", "command": "COMMAND",
+}
+# Columns shown before COMMAND, with their alignment.
+COLUMNS = [
+    ("user", "left"), ("pid", "right"), ("pcpu", "right"), ("pmem", "right"),
+    ("vsz", "right"), ("rss", "right"), ("tt", "left"), ("stat", "left"),
+    ("start", "right"), ("time", "right"),
+]
+
+
+def read_processes():
+    """Run ps and return a dict of pid -> process record."""
+    ps_format = ",".join(field + "=" for field in PS_FIELDS)
+    ps = subprocess.Popen(
+        ["ps", "-a", "-x", "-w", "-w", "-o", ps_format],
+        stdout=subprocess.PIPE,
+    )
+    raw_output, _ = ps.communicate()
+    if ps.returncode != 0:
+        sys.exit("psf: ps exited with code {}".format(ps.returncode))
+
+    processes = {}
+    for line in raw_output.decode("utf-8", errors="replace").splitlines():
+        parts = line.split(None, len(PS_FIELDS) - 1)
+        if len(parts) < len(PS_FIELDS) - 1:
+            continue
+        if len(parts) == len(PS_FIELDS) - 1:
+            parts.append("")
+        record = dict(zip(PS_FIELDS, parts))
+        try:
+            record["pid"] = int(record["pid"])
+            record["ppid"] = int(record["ppid"])
+        except ValueError:
+            continue
+        # Hide our own helper ps process.
+        if record["pid"] == ps.pid:
+            continue
+        processes[record["pid"]] = record
+    return processes
+
+
+def build_forest(processes, root_pid=None):
+    """Return a list of (record, tree_prefix) in display order."""
+    children = {}
+    roots = []
+    for pid in sorted(processes):
+        ppid = processes[pid]["ppid"]
+        if ppid in processes and ppid != pid:
+            children.setdefault(ppid, []).append(pid)
+        else:
+            roots.append(pid)
+
+    if root_pid is not None:
+        if root_pid not in processes:
+            sys.exit("psf: no such process: {}".format(root_pid))
+        roots = [root_pid]
+
+    rows = []
+
+    def walk(pid, indent, is_root, is_last):
+        if is_root:
+            prefix = ""
+            child_indent = ""
+        else:
+            prefix = indent + " \\_ "
+            child_indent = indent + ("    " if is_last else " |  ")
+        rows.append((processes[pid], prefix))
+        kids = children.get(pid, [])
+        for index, kid in enumerate(kids):
+            walk(kid, child_indent, False, index == len(kids) - 1)
+
+    # Deep trees are unlikely, but do not rely on the default limit.
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), len(processes) + 100))
+    for pid in roots:
+        walk(pid, "", True, True)
+    return rows
+
+
+def render(rows, show_header=True):
+    """Format rows as aligned text lines."""
+    widths = {}
+    for name, _ in COLUMNS:
+        values = [str(record[name]) for record, _ in rows]
+        if show_header:
+            values.append(HEADER[name])
+        widths[name] = max(len(value) for value in values) if values else 0
+
+    def format_line(get_value, command):
+        cells = []
+        for name, align in COLUMNS:
+            value = str(get_value(name))
+            if align == "left":
+                cells.append(value.ljust(widths[name]))
+            else:
+                cells.append(value.rjust(widths[name]))
+        return " ".join(cells) + " " + command
+
+    lines = []
+    if show_header:
+        lines.append(format_line(lambda name: HEADER[name], HEADER["command"]))
+    for record, prefix in rows:
+        lines.append(format_line(lambda name: record[name], prefix + record["command"]))
+    return lines
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="psf",
+        description="Process tree for macOS, similar to `ps axfuwww` on Linux.",
+    )
+    parser.add_argument("--pid", type=int, help="show only the subtree of this PID")
+    parser.add_argument("--no-header", action="store_true", help="do not print the header line")
+    parser.add_argument("--version", action="version", version="%(prog)s " + VERSION)
+    args = parser.parse_args()
+
+    rows = build_forest(read_processes(), root_pid=args.pid)
+    try:
+        for line in render(rows, show_header=not args.no_header):
+            print(line)
+    except BrokenPipeError:
+        # Allow `psf | head` without a traceback.
+        sys.stderr.close()
+
+
+if __name__ == "__main__":
+    main()
